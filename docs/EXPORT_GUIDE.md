@@ -159,6 +159,28 @@ chunked for search; paid posts whose body isn't publicly served still land as a
 title/subtitle row. Reloads are full-replace in one transaction, so reruns are safe.
 
 
+## Metricool (posts and stats from a scheduler you already use)
+
+If you schedule through Metricool, it already holds every post you published on
+Instagram, LinkedIn, TikTok, X, Threads and Facebook, with the caption as posted and the
+current likes, comments and views. `scripts/metricool.py` loads them through Metricool's
+own interfaces, so no scraper and no per-network token. There are two ways in:
+
+- **With an API token** (Metricool Advanced or Custom plan): set `METRICOOL_TOKEN`,
+  `METRICOOL_USER_ID` and `METRICOOL_BLOG_ID` in `oracle/.env` and the daily sync runs
+  it as a step.
+- **Without a token**, through Metricool's MCP connector: a scheduled assistant task
+  calls the connector once per network, then runs
+  `./.venv/bin/python scripts/metricool.py --from-sessions 30`. The loader reads the
+  connector's answers out of the session transcript, so captions are never retyped. Set
+  `METRICOOL_VIA_CONNECTOR=1` so the sync knows the socials are covered.
+
+Either way the write is update-first. A post already in the brain keeps its row, its
+transcript and its tags, and only its numbers refresh. A caption is replaced only when
+its words changed. Videos are marked `reel` or `video`, so the Transcripts step adds
+what you said on camera next to the caption. YouTube stays with `youtube_harvest.py`.
+
+
 ## Google Drive
 
 Connect specific Drive folders to your brain — Google Docs become searchable

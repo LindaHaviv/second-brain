@@ -225,6 +225,12 @@
           "scope": "generic"
         },
         {
+          "name": "Metricool",
+          "desc": "Collect step (Metricool): your published posts + their stats, from the scheduler you",
+          "where": "scripts/metricool.py",
+          "scope": "generic"
+        },
+        {
           "name": "Notion",
           "desc": "Collect step (Notion): your content calendar + planning/brand pages -> the brain.",
           "where": "scripts/notion.py",
@@ -277,6 +283,12 @@
           "name": "Apply schema",
           "desc": "Apply the schema files (oracle/schema/0*.sql) over a db.open_connection() connection.",
           "where": "scripts/apply_schema.py",
+          "scope": "generic"
+        },
+        {
+          "name": "Backup",
+          "desc": "Copy the whole brain out of the database to dated files on this machine.",
+          "where": "scripts/backup.py",
           "scope": "generic"
         },
         {

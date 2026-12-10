@@ -66,18 +66,28 @@ def iso(s):
         return None
 
 
+def archive_page(data):
+    """(posts, next_cursor) from one archive response. Substack returns
+    {"posts": [...], "nextCursor": ...}; a bare list (the older shape) has no cursor."""
+    if isinstance(data, dict):
+        return list(data.get("posts") or []), data.get("nextCursor")
+    return list(data or []), None
+
+
 def archive():
     """Every post in the publication's public archive, newest first."""
-    offset = 0
+    cursor = None
     while True:
-        r = requests.get(f"{BASE}/api/v1/archive", headers=UA, timeout=30,
-                         params={"sort": "new", "offset": offset, "limit": 50})
+        params = {"sort": "new", "limit": 25}
+        if cursor:
+            params["cursor"] = cursor
+        r = requests.get(f"{BASE}/api/v1/archive", headers=UA, timeout=30, params=params)
         r.raise_for_status()
-        batch = r.json()
-        if not batch:
+        batch, cursor = archive_page(r.json())
+        if batch:
+            yield from batch
+        if not (batch and cursor):
             return
-        yield from batch
-        offset += len(batch)
 
 
 def body_of(slug):

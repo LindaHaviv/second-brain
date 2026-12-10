@@ -6,7 +6,10 @@ Two kinds of staleness, per source:
   export/manual sources: days since the NEWEST ITEM — past the threshold means it's
     time to request a fresh export (chat platforms have no push API).
   auto sources: days since the loader LAST TOUCHED the rows (ORA_ROWSCN) — if the
-    scheduled sync stops running, this is the alarm.
+    scheduled sync stops running, this is the alarm. Touch alone can lie: other sync
+    steps (transcripts, reconcile) rewrite old rows, so a loader that fails every run
+    still looks "loaded 1d ago". Auto sources with a 4th rule field (quiet_days) are
+    ALSO stale when the newest item is older than that — "nothing new in N days".
 
 No LLM: deterministic SQL + formatting. The report is saved into the brain (unless
 --no-save), so "how fresh are my sources?" is answerable from any connected chat.
@@ -25,14 +28,19 @@ import content  # noqa: E402
 import db       # noqa: E402
 
 # EDIT ME: your sources. mode 'export'/'manual' ages by newest item; 'auto' by loader touch.
+# Optional 4th field on auto sources: quiet_days — newest item older than this is stale too.
+# Set it a little past your longest normal posting gap, so a real break reads as a nudge
+# to check, and a dead loader can't hide behind row touches for weeks.
+QUIET_ACTION = "nothing new in {days}d - if you posted since, the loader is failing (check the sync log)"
 RULES = {
     "chatgpt":     ("export", 30, "request a ChatGPT export (Settings > Data controls); the watcher does the rest"),
     "claude":      ("export", 30, "request a Claude export (Settings > Privacy); the watcher does the rest"),
-    "instagram":   ("auto",    3, "daily sync may not be running - check the sync log / API token"),
-    "linkedin":    ("auto",    9, "weekly Apify self-scrape may not be running - check sync log / Apify credit"),
-    "tiktok":      ("auto",    9, "weekly Apify self-scrape may not be running - check sync log / Apify credit"),
-    "x":           ("auto",    9, "weekly Apify self-scrape may not be running - check sync log / Apify credit"),
-    "youtube":     ("auto",   16, "scheduled harvest may be failing - check the sync log (14d cadence + slack)"),
+    "instagram":   ("auto",    3, "no new rows - check the Metricool pull (scheduled task or sync step) ran", 14),
+    "linkedin":    ("auto",    9, "no new rows - check the Metricool pull (scheduled task or sync step) ran", 14),
+    "tiktok":      ("auto",    9, "no new rows - check the Metricool pull (scheduled task or sync step) ran", 14),
+    "x":           ("auto",    9, "no new rows - check the Metricool pull (scheduled task or sync step) ran", 14),
+    "threads":     ("auto",    9, "no new rows - check the Metricool pull (scheduled task or sync step) ran", 14),
+    "youtube":     ("auto",   16, "scheduled harvest may be failing - check the sync log (14d cadence + slack)", 30),
     "notion":      ("auto",    3, "daily sync may not be running - check the sync log"),
     "claude_code": ("auto",    3, "daily sync may not be running - check the sync log"),
 }
@@ -66,7 +74,7 @@ def report(stats):
     intro = ("How fresh is each data source in my second brain - when did I last export "
              f"my chats and when did each source last update? Report for {today}:")
     lines, alerts = [intro, ""], []
-    for p, (mode, limit, action) in RULES.items():
+    for p, (mode, limit, action, *extra) in RULES.items():
         s = stats.get(p)
         if not s:
             lines.append(f"[--] {p}: no data yet")
@@ -75,10 +83,16 @@ def report(stats):
         stale = age is None or age > limit
         basis = "newest item" if mode in ("export", "manual") else "last loaded"
         shown = "?" if age is None else f"{age}d"
-        lines.append(f"[{'!!' if stale else 'ok'}] {p}: {basis} {shown} ago "
+        quiet = extra[0] if extra and mode == "auto" else None
+        newest = s["newest_days"]
+        too_quiet = quiet is not None and newest is not None and newest > quiet
+        extra_txt = f", newest item {newest}d ago (quiet limit {quiet}d)" if quiet is not None and newest is not None else ""
+        lines.append(f"[{'!!' if stale or too_quiet else 'ok'}] {p}: {basis} {shown} ago{extra_txt} "
                      f"({s['count']} items, {mode}, limit {limit}d)")
         if stale:
             alerts.append(f"- {p}: {action}")
+        elif too_quiet:
+            alerts.append(f"- {p}: " + QUIET_ACTION.format(days=newest))
     for p in sorted(INFO_ONLY & set(stats)):
         lines.append(f"[ok] {p}: {stats[p]['count']} items (written on demand)")
     lines.append("")

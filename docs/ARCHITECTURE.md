@@ -80,6 +80,9 @@ authenticated door** every client uses. No client talks to the DB directly.
 - **Audit-log every MCP tool call** (who/what/when) — the brain already has a memory/audit pattern.
 - **Rate-limit** the MCP endpoint; alert on failures (failures-only notifications).
 - **Backups**: Autonomous auto-backup + point-in-time recovery; also keep the canonical `sources/`.
+  The database's own backups live behind the same login as the database, so the daily sync also
+  ends with `scripts/backup.py`: every table to gzipped JSON-lines under `exports/backup/<date>/`
+  (vectors included, verified on write, newest 7 kept). That copy is readable with no database at all.
 
 ## The MCP server, "done well"
 - OAuth/bearer **auth seam** (start bearer, grow to OAuth) with read/write **scopes**.

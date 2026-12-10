@@ -13,14 +13,23 @@ layers; a backstop that comments on everything is noise, and silence means healt
 
 Quiet is stateless: alerting decisions derive from hours_since alone, so no state
 survives restarts and none is needed. First day past the window alerts, then every third
-day while the outage persists (day 0, 3, 6, ...). With the default 24h check interval
-each day is evaluated about once. Known wrinkle, accepted: a redeploy mid-outage restarts
+day while the outage persists (day 0, 3, 6, ...). check_once sends each overdue-day's
+message at most once per process, however often it checks. Known wrinkle, accepted: a redeploy mid-outage restarts
 the clock on the process (not the math), so an alert-day deploy can repeat that day's
 message.
 
+DB CANARY: every check first does a real 1-row read of `posts` in a worker thread with
+a hard limit. A database that stops answering makes the heartbeat read hang instead of
+fail, and a hung check alerts nobody. So a DB that doesn't answer within
+SENTINEL_CANARY_SECONDS is an alert of its own (first detection, then once a day), and
+its recovery sends one "back" line. Checks run hourly so a freeze is caught within the
+hour; the heartbeat alert is sent at most once per overdue-day, so hourly checks don't
+turn it into hourly noise.
+
 Config (all optional):
   SENTINEL=0                off switch (default on; sends only if Telegram is configured)
-  SENTINEL_INTERVAL_HOURS   check cadence, default 24
+  SENTINEL_INTERVAL_HOURS   check cadence, default 1
+  SENTINEL_CANARY_SECONDS   DB canary limit, default 90
   SYNC_EXPECTED_HOURS       same window source_status uses, default health.EXPECTED_HOURS
   TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID   delivery (Fly secrets); unset -> log-only
 
@@ -29,9 +38,17 @@ zero takes its sentinel down with it.
 """
 import math
 import os
+import threading
 import time
 
 import health
+
+DB_FIX = ("restart it: Oracle Cloud console > Autonomous Database > your database > "
+          "More actions > Restart (takes ~5 min)")
+DB_REMIND_HOURS = 24
+_sent = set()          # heartbeat alert keys already sent by this process
+_db_down_since = None  # epoch of first failed canary, None while healthy
+_db_last_sent = None
 
 
 def should_alert(verdict, expected_hours=None):
@@ -57,27 +74,97 @@ def should_alert(verdict, expected_hours=None):
             "I re-check daily and re-alert every 3 days while this persists.")
 
 
-def check_once():
-    """One check: read the heartbeat, decide, deliver. Returns the message sent (or that
-    would have been sent, when Telegram is unconfigured) for logging/tests; None if quiet."""
-    import db
-    conn = db.open_connection()
-    try:
-        verdict = health.verdict(health.last_heartbeat(conn))
-    finally:
-        conn.close()
-    msg = should_alert(verdict)
-    if not msg:
-        print(f"[sentinel] healthy (state={verdict['state']}, "
-              f"hours_since={verdict['hours_since']}) — silence means healthy", flush=True)
-        return None
+def _with_limit(fn, seconds):
+    """Run fn in a daemon thread; (True, result) or (False, error-text). A hung socket
+    read can't be interrupted, so on timeout the thread is abandoned (daemon) and the
+    caller moves on. That is the point: the check must not hang with the database."""
+    box = {}
+
+    def run():
+        try:
+            box["ok"] = fn()
+        except Exception as e:  # noqa: BLE001
+            box["err"] = f"{type(e).__name__}: {str(e)[:120]}"
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        return False, f"a 1-row read took over {seconds:.0f}s"
+    if "err" in box:
+        return False, box["err"]
+    return True, box["ok"]
+
+
+def db_alert(ok, detail, now, down_since, last_sent, remind_hours=DB_REMIND_HOURS):
+    """Pure + unit-tested canary bookkeeping. -> (message or None, down_since, last_sent).
+    First failure alerts; a continuing outage reminds every remind_hours; the first
+    success after an outage sends one recovery line."""
+    if ok:
+        if down_since is not None:
+            hrs = (now - down_since) / 3600
+            return (f"✅ second brain: database answering again (was down ~{hrs:.0f}h).",
+                    None, None)
+        return None, None, None
+    if down_since is None:
+        return (f"🚨 second brain (Fly): DATABASE NOT ANSWERING ({detail}). Search, the "
+                f"phone front door and every sync are blocked. Fix: {DB_FIX}", now, now)
+    if now - last_sent >= remind_hours * 3600:
+        hrs = (now - down_since) / 3600
+        return (f"🚨 second brain (Fly): database STILL not answering after {hrs:.0f}h. "
+                f"Fix: {DB_FIX}", down_since, now)
+    return None, down_since, last_sent
+
+
+def _send(msg):
     import telegram_api
     if telegram_api.configured():
         telegram_api.send_message(msg)
         print("[sentinel] alert delivered", flush=True)
     else:
         print("[sentinel] ALERT (log-only, no Telegram configured): " + msg, flush=True)
-    return msg
+
+
+def check_once():
+    """One check: DB canary, then (if the DB answers) the heartbeat. Returns the
+    message(s) sent, or None when quiet."""
+    global _db_down_since, _db_last_sent
+    import db
+
+    def read():
+        conn = db.open_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("select 1 from posts fetch first 1 rows only")
+            cur.fetchall()
+            return health.verdict(health.last_heartbeat(conn))
+        finally:
+            conn.close()
+
+    ok, result = _with_limit(read, float(os.environ.get("SENTINEL_CANARY_SECONDS", "90")))
+    msg, _db_down_since, _db_last_sent = db_alert(
+        ok, result, time.time(), _db_down_since, _db_last_sent)
+    sent = []
+    if msg:
+        _send(msg)
+        sent.append(msg)
+    if not ok:
+        return "\n".join(sent) or None
+    verdict = result
+    beat = should_alert(verdict)
+    if beat:
+        expected = float(os.environ.get("SYNC_EXPECTED_HOURS", health.EXPECTED_HOURS))
+        hours = verdict.get("hours_since") or 0
+        key = f"{verdict['state']}-{math.floor(max(0.0, hours - expected) / 24)}"
+        if key not in _sent:          # hourly checks, at most one message per overdue-day
+            _sent.add(key)
+            _send(beat)
+            sent.append(beat)
+    elif verdict.get("state") in ("ok", "degraded"):
+        _sent.clear()
+    if not sent:
+        print(f"[sentinel] healthy (db ok, state={verdict['state']}, "
+              f"hours_since={verdict['hours_since']}) — silence means healthy", flush=True)
+    return "\n".join(sent) or None
 
 
 def run_forever():
@@ -85,7 +172,7 @@ def run_forever():
     delay (skip transient boot states during a deploy), then check every interval.
     Failures never kill the thread — a broken check must not take the server with it."""
     time.sleep(float(os.environ.get("SENTINEL_STARTUP_DELAY", "300")))
-    interval = float(os.environ.get("SENTINEL_INTERVAL_HOURS", "24")) * 3600
+    interval = float(os.environ.get("SENTINEL_INTERVAL_HOURS", "1")) * 3600
     while True:
         try:
             check_once()

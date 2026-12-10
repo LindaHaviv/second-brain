@@ -38,6 +38,9 @@ STEPS = [
     ("IG token refresh", [str(ROOT / "scripts" / "instagram_token.py"),
                           "--refresh", "--auto"],                       "IG_ACCESS_TOKEN"),
     ("Instagram",    [str(ROOT / "scripts" / "instagram.py")],          "IG_ACCESS_TOKEN"),
+    # Metricool: official API, one token, posts + stats for IG/LinkedIn/TikTok/X/Threads/Facebook.
+    # Once it's configured, the Apify self-scrapes it covers are skipped (see SUPERSEDED).
+    ("Metricool",    [str(ROOT / "scripts" / "metricool.py")],          "METRICOOL_TOKEN"),
     # apify fallback keeps IG fresh while the official-API token path is unconfigured
     ("Instagram (Apify)", [str(ROOT / "scripts" / "instagram_apify.py")], "IG_HANDLE"),
     ("LinkedIn",     [str(ROOT / "scripts" / "linkedin_apify.py")],     "APIFY_TOKEN"),
@@ -66,7 +69,26 @@ STEPS = [
     ("Memory expiry", [str(ROOT / "scripts" / "memory_expire.py"), "--apply"],  None),
     ("Memory review", [str(ROOT / "scripts" / "memory_review.py"), "--write"],  None),
     ("Registry",     [str(ROOT / "scripts" / "build_registry.py")],     None),  # auto-detect what's built
+    # last, so the snapshot holds everything this run loaded: a full local copy of every
+    # table, readable without the database (exports/backup/<date>/, newest 7 kept)
+    ("Backup",       [str(ROOT / "scripts" / "backup.py")],             None),
 ]
+
+# step label -> the env var whose presence retires it. Apify scrapes stay as the fallback
+# for a clone without Metricool, and come back if the token is removed.
+SUPERSEDED = {"Instagram (Apify)": "METRICOOL_TOKEN", "LinkedIn": "METRICOOL_TOKEN",
+              "TikTok": "METRICOOL_TOKEN", "X": "METRICOOL_TOKEN",
+              "Threads": "METRICOOL_TOKEN"}
+# Metricool without a token: a scheduled assistant task pulls through the connector and runs
+# `metricool.py --from-sessions` (see that file). METRICOOL_VIA_CONNECTOR=1 says so, and
+# retires the same scrapes.
+METRICOOL_SWITCHES = ("METRICOOL_TOKEN", "METRICOOL_VIA_CONNECTOR")
+
+
+def superseded(label, env):
+    """True when Metricool (by token or by connector) covers this step."""
+    return label in SUPERSEDED and any(env.get(k) for k in METRICOOL_SWITCHES)
+
 
 def resolve_memory_backend(env):
     """Mirrors research_agent._resolve_backend: unset -> oamp, except ollama -> custom.
@@ -136,13 +158,31 @@ def _write_status(results):
         print(f"  (heartbeat write failed — panel ages until next success: {e})")
 
 
+# Hard ceiling per step, in minutes. A step that hangs (a DB read that never returns, a
+# stuck HTTP call) would otherwise hold sync.lock indefinitely, so no later sync could
+# start. Past its limit a step is killed and recorded as a fail; the sync moves on.
+# Limits sit well above each step's slowest normal run in exports/sync_status.json.
+STEP_LIMIT_MIN = int(os.environ.get("SYNC_STEP_LIMIT_MIN", "30"))
+STEP_LIMITS_MIN = {"Claude Code": 90, "Wiki refresh": 90, "Google Drive": 60,
+                   "Notion": 45, "Live posts": 75, "Transcripts": 90, "Metricool": 30}
+
+
 def _run_step(label, argv, results):
     import time
     t0 = time.time()
     env = dict(os.environ, LOOP_LABEL=label)   # tag the loop ledger per step
-    rc = subprocess.run([PY, *argv], env=env).returncode
-    results.append({"label": label, "status": "fail" if rc else "ok",
-                    "seconds": round(time.time() - t0, 1)})
+    limit = STEP_LIMITS_MIN.get(label, STEP_LIMIT_MIN)
+    why = None
+    try:
+        rc = subprocess.run([PY, *argv], env=env, timeout=limit * 60).returncode
+    except subprocess.TimeoutExpired:          # run() has already killed the child
+        rc, why = 1, f"timed out after {limit} min (killed)"
+        print(f"  {label}: {why}")
+    entry = {"label": label, "status": "fail" if rc else "ok",
+             "seconds": round(time.time() - t0, 1)}
+    if why:
+        entry["why"] = why
+    results.append(entry)
     return rc
 
 
@@ -197,10 +237,24 @@ def main():
             results.append({"label": label, "status": "skip", "seconds": 0,
                             "why": "skipped on this runner (SYNC_SKIP_STEPS)"})
             continue
+        if superseded(label, os.environ):
+            print(f"— skip {label} (covered by Metricool)")
+            results.append({"label": label, "status": "skip", "seconds": 0,
+                            "why": "covered by Metricool"})
+            continue
         if need and not os.environ.get(need):
             print(f"— skip {label} (no {need})")
             results.append({"label": label, "status": "skip", "seconds": 0,
                             "why": f"no {need} configured"})
+            continue
+        timeouts = sum(1 for r in results if "timed out" in r.get("why", ""))
+        if timeouts >= 2:
+            # Two hung steps in one run = something shared is down (almost always the
+            # database). Grinding through every remaining limit would hold the lock for
+            # hours; stop, record why, and let the watchdog's DB check raise the alarm.
+            print(f"— skip {label} (run aborted: {timeouts} steps timed out)")
+            results.append({"label": label, "status": "skip", "seconds": 0,
+                            "why": f"run aborted after {timeouts} timeouts"})
             continue
         print(f"\n=== {label} ===", flush=True)
         if _run_step(label, argv, results):
