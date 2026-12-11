@@ -69,6 +69,10 @@ STEPS = [
     ("Memory expiry", [str(ROOT / "scripts" / "memory_expire.py"), "--apply"],  None),
     ("Memory review", [str(ROOT / "scripts" / "memory_review.py"), "--write"],  None),
     ("Registry",     [str(ROOT / "scripts" / "build_registry.py")],     None),  # auto-detect what's built
+    # after every write of this run: the repo and the brain audit themselves (tracked
+    # files, hooks, untagged rows, credential shapes, notes vs the privacy deny-list).
+    # A RED finding fails the step, and the watchdog reports that on the FIRST failure.
+    ("Security check", [str(ROOT / "scripts" / "security_check.py")], None),
     # last, so the snapshot holds everything this run loaded: a full local copy of every
     # table, readable without the database (exports/backup/<date>/, newest 7 kept)
     ("Backup",       [str(ROOT / "scripts" / "backup.py")],             None),
@@ -88,6 +92,68 @@ METRICOOL_SWITCHES = ("METRICOOL_TOKEN", "METRICOOL_VIA_CONNECTOR")
 def superseded(label, env):
     """True when Metricool (by token or by connector) covers this step."""
     return label in SUPERSEDED and any(env.get(k) for k in METRICOOL_SWITCHES)
+
+
+# Steps that skip for want of a credential, yet lose nothing while Metricool carries the
+# same content: the Instagram Graph API pair, and the token loader itself when the pull
+# comes through the connector.
+COVERED_WHEN_METRICOOL = {"IG token refresh", "Instagram"}
+
+
+def expected_skip(label, env):
+    """True when this step skipping is the plan, not a gap. The heartbeat marks those so
+    the status panel reports only skips that cost something."""
+    if superseded(label, env):
+        return True
+    on = any(env.get(k) for k in METRICOOL_SWITCHES)
+    if label in COVERED_WHEN_METRICOOL:
+        return on
+    if label == "Metricool":
+        return bool(env.get("METRICOOL_VIA_CONNECTOR")) and not env.get("METRICOOL_TOKEN")
+    return False
+
+
+# Steps of your own, kept out of the public repo: private/sync_steps.json, a list of
+#   {"label": "My step", "argv": ["private/agents/my_step.py", "run"],
+#    "need": "SOME_ENV_VAR" | "LLM" | null, "after": "Claude Code learnings", "limit_min": 30}
+# argv[0] is relative to the repo root. `after` names an existing step; without it (or
+# with an unknown name) the step runs at the end, just before Backup. They get the same
+# time limit, heartbeat and failure alerts as every other step.
+PRIVATE_STEPS_FILE = ROOT / "private" / "sync_steps.json"
+
+
+def with_private_steps(steps, path=None, limits=None):
+    """steps + the ones declared in private/sync_steps.json. A missing file changes
+    nothing; a broken file or entry is reported and skipped, never fatal."""
+    import json
+    path = pathlib.Path(path or PRIVATE_STEPS_FILE)
+    limits = STEP_LIMITS_MIN if limits is None else limits
+    steps = list(steps)
+    if not path.exists():
+        return steps
+    try:
+        entries = json.loads(path.read_text())
+        assert isinstance(entries, list)
+    except Exception as e:  # noqa: BLE001
+        print(f"!! {path.name} unreadable ({type(e).__name__}): private steps skipped")
+        return steps
+    for e in entries:
+        try:
+            label, argv = e["label"], [str(a) for a in e["argv"]]
+            script = (ROOT / argv[0]).resolve()
+            if any(s[0] == label for s in steps) or not script.is_relative_to(ROOT):
+                raise ValueError("label already in use, or script outside the repo")
+            need = LLM_KEY if e.get("need") == "LLM" else e.get("need")
+            step = (label, [str(script), *argv[1:]], need)
+            names = [s[0] for s in steps]
+            at = (names.index(e["after"]) + 1 if e.get("after") in names
+                  else names.index("Backup") if "Backup" in names else len(steps))
+            steps.insert(at, step)
+            if e.get("limit_min"):
+                limits[label] = int(e["limit_min"])
+        except Exception as err:  # noqa: BLE001
+            print(f"!! {path.name}: entry {e!r} skipped ({type(err).__name__}: {err})")
+    return steps
 
 
 def resolve_memory_backend(env):
@@ -216,7 +282,7 @@ def main():
         print("=== Chat exports (watch folder) ===", flush=True)
         _run_step("Chat exports", [str(ROOT / "scripts" / "ingest_exports.py")], results)
 
-    steps = list(STEPS)
+    steps = with_private_steps(STEPS)
     if _tags_look_reset():
         print("!! chat visibility tags look RESET (fresh import?) — classifying before rebuild")
         # insert right before the wiki refresh: AFTER every ingest step (so freshly
@@ -240,12 +306,17 @@ def main():
         if superseded(label, os.environ):
             print(f"— skip {label} (covered by Metricool)")
             results.append({"label": label, "status": "skip", "seconds": 0,
-                            "why": "covered by Metricool"})
+                            "why": "covered by Metricool", "expected": True})
             continue
         if need and not os.environ.get(need):
             print(f"— skip {label} (no {need})")
-            results.append({"label": label, "status": "skip", "seconds": 0,
-                            "why": f"no {need} configured"})
+            rec = {"label": label, "status": "skip", "seconds": 0,
+                   "why": f"no {need} configured"}
+            if expected_skip(label, os.environ):
+                rec["why"] = ("pulled through the Metricool connector" if label == "Metricool"
+                              else "covered by Metricool")
+                rec["expected"] = True
+            results.append(rec)
             continue
         timeouts = sum(1 for r in results if "timed out" in r.get("why", ""))
         if timeouts >= 2:

@@ -49,14 +49,17 @@ def verdict(heartbeat, now=None, expected_hours=EXPECTED_HOURS):
       {'state': 'no-heartbeat'|'ok'|'degraded'|'down', 'hours_since': float|None,
        'trouble': ['<step>: fail|skip', ...]}
     'down' = no run inside the expected window (machine off/asleep — local capabilities
-    unavailable); 'degraded' = ran on time but some steps failed or skipped."""
+    unavailable); 'degraded' = ran on time but some steps failed or skipped. A skip the
+    writer marked `expected` (another step carries the same content) is not trouble."""
     if heartbeat is None:
         return {"state": "no-heartbeat", "hours_since": None, "trouble": []}
     now = now or datetime.datetime.now()
     hours = max(0.0, (now - heartbeat["run_at"]).total_seconds() / 3600)
     trouble = [f"{s.get('label', '?')}: {s.get('status', '?')}"
                + (f" ({s['why']})" if s.get("why") else "")
-               for s in heartbeat["steps"] if s.get("status") != "ok"]
+               for s in heartbeat["steps"]
+               if s.get("status") != "ok"
+               and not (s.get("status") == "skip" and s.get("expected"))]
     state = "down" if hours > expected_hours else ("degraded" if trouble else "ok")
     return {"state": state, "hours_since": round(hours, 1), "trouble": trouble}
 

@@ -115,6 +115,17 @@ def test_streak_alert_names_a_fix():
     assert "Fix:" in msg and "sync.log" in msg
 
 
+def test_security_finding_alerts_on_the_first_failure_only_for_listed_steps():
+    run = {"run_at": "2026-12-01T09:00", "steps": [
+        {"label": "Security check", "status": "fail"}, {"label": "Notion", "status": "fail"}]}
+    lines = w.first_fail_lines([run])
+    assert len(lines) == 1 and "Security check" in lines[0] and "Fix:" in lines[0]
+    ok = {"run_at": "2026-12-02T09:00", "steps": [{"label": "Security check", "status": "ok"}]}
+    assert w.first_fail_lines([run, ok]) == [] and w.first_fail_lines([]) == []
+    # same wording every day, so the dedupe sends it once
+    assert w._key(lines[0]) == w._key(w.first_fail_lines([run, run])[0])
+
+
 def test_every_scheduled_job_has_a_ceiling():
     """A new launchd job without a ceiling could freeze unnoticed again."""
     import plistlib

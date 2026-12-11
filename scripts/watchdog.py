@@ -73,7 +73,23 @@ FIX_HINTS = {
     "Metricool": "Metricool API token rejected or plan lost API access: Metricool > Account Settings > API",
     "Transcripts": "video download or transcription failing: ask Claude to check the Transcripts step",
     "Chat exports": "a dropped export zip failed to load: ask Claude to check ingest_exports",
+    "Security check": "open the newest report in private/reports/security/, or ask Claude "
+                      "what the security check found",
 }
+
+# Steps whose FIRST failure is worth a message: a finding, not a flaky network call.
+# Everything else waits for a streak (see compose_alert).
+ALERT_ON_FIRST_FAIL = {"Security check"}
+
+
+def first_fail_lines(history, labels=ALERT_ON_FIRST_FAIL):
+    """Pure + unit-tested: one line per listed step that failed on the LATEST sync run."""
+    if not history:
+        return []
+    return [f"second brain: {s.get('label')} found something on the last sync. "
+            f"Fix: {FIX_HINTS.get(s.get('label'), 'ask Claude to read the sync log')}"
+            for s in history[-1].get("steps", [])
+            if s.get("label") in labels and s.get("status") == "fail"]
 
 # Scheduled jobs (launchd ProgramArguments[1], relative to the repo) and the most hours
 # a single run may take. Only these are ever stopped: MCP servers and other long-lived
@@ -346,13 +362,16 @@ def main():
             from memory_review import failing_streaks
             status = ROOT / "exports" / "sync_status.json"
             history = json.loads(status.read_text()) if status.exists() else []
-            streaks = failing_streaks(history)
+            streaks = [s for s in failing_streaks(history)
+                       if s["step"] not in ALERT_ON_FIRST_FAIL]   # those have their own line
+            first = first_fail_lines(history)
         except Exception:
-            streaks = []   # a malformed ledger must not silence the down/no-heartbeat check
+            streaks, first = [], []   # a malformed ledger must not silence the down check
         alert = compose_alert(verdict, streaks)
+        lines.extend(first)
         if alert:
             lines.extend(alert.splitlines())
-        else:
+        elif not first:
             print(f"watchdog: pipeline ok (state={verdict['state']}, "
                   f"last run {verdict['hours_since']}h ago)")
     wh = _check_webhook()

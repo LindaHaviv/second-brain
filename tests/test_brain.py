@@ -1126,6 +1126,15 @@ def test_health_verdict_states():
         {"label": "Instagram", "status": "skip",
          "why": "no IG_ACCESS_TOKEN configured"}]}, now)
     assert v["trouble"] == ["Instagram: skip (no IG_ACCESS_TOKEN configured)"]
+    # a skip marked expected (another step carries the content) is not trouble; a
+    # FAILED step never hides behind that mark
+    v = health.verdict({"run_at": fresh, "steps": [
+        {"label": "X", "status": "skip", "why": "covered by Metricool", "expected": True},
+        {"label": "Notion", "status": "ok"}]}, now)
+    assert v["state"] == "ok" and v["trouble"] == []
+    v = health.verdict({"run_at": fresh, "steps": [
+        {"label": "X", "status": "fail", "expected": True}]}, now)
+    assert v["state"] == "degraded" and v["trouble"] == ["X: fail"]
     assert health.verdict({"run_at": old, "steps": ok_steps}, now)["state"] == "down"
     # expected window is configurable: 50h old is fine on a 72h cadence
     assert health.verdict({"run_at": old, "steps": ok_steps}, now,
